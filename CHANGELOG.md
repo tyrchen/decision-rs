@@ -3,6 +3,17 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 ---
+## [unreleased]
+
+### Features
+
+- add OAuth bearer-token authentication and bump to 0.8.0 (#8) - ([4096bcf](https://github.com/tyrchen/decision-rs/commit/4096bcf31aafe81e1b307e64868664734da9b3aa)) - Tyr Chen
+
+### Other
+
+- Update CHANGELOG.md - ([77717ab](https://github.com/tyrchen/decision-rs/commit/77717ab15b8f5066c194882ce1586a0a7166586f)) - Tyr Chen
+
+---
 ## [decision-rs-v0.7.0](https://github.com/tyrchen/decision-rs/compare/decision-rs-v0.6.0..decision-rs-v0.7.0) - 2026-11-17
 
 ### Features

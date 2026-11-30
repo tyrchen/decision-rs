@@ -1400,9 +1400,8 @@ mod gemini_tests {
         let result = client.ask("Please refund me.", &schema()).await;
         match (fits && cfg!(feature = "retry"), result) {
             (true, Ok(response)) => assert_eq!(response.meta.attempts, 2),
-            (false, Err(Error::Timeout)) if cfg!(feature = "retry") => {}
             (false, Err(Error::RateLimited { retry_after_secs })) => {
-                assert!(!cfg!(feature = "retry") && retry_after_secs.is_some());
+                assert_eq!(retry_after_secs, Some(if fits { 0 } else { 60 }));
             }
             (_, other) => panic!("unexpected result {other:?}"),
         }

@@ -9,7 +9,8 @@ use crate::{
     account::validate_account, question::validate_key,
 };
 
-/// Retry policy. Retry-After is honored even beyond the computed backoff cap.
+/// Retry policy. Retry-After is honored even beyond the computed backoff cap. A wait that
+/// cannot fit in the request deadline ends the call with the server's error, not a timeout.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 #[non_exhaustive]

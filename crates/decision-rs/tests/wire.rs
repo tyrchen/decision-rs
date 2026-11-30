@@ -432,26 +432,116 @@ async fn test_should_enforce_deadline_without_replaying_sent_requests() {
         Err(Error::Timeout)
     ));
 }
+fn gemini_client(server: &MockServer, s: Settings) -> Client {
+    let endpoint =
+        Endpoint::gemini_decisions(&format!("{}/v1beta/decisions", server.uri())).unwrap();
+    Client::for_endpoint_with(
+        endpoint,
+        Auth::ApiKey("fixture-key".into()),
+        "fixture-model".parse().unwrap(),
+        HttpClient::new().unwrap(),
+        s,
+    )
+    .unwrap()
+}
+fn google_rate_limit(delay: Option<&str>) -> Value {
+    let details: Vec<Value> = delay
+        .map(|delay| json!({"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":delay}))
+        .into_iter()
+        .collect();
+    json!({"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted.","details":details}})
+}
+/// A server-requested or computed wait that cannot fit in the deadline ends the call at
+/// once with the rate-limit error, never a deadline expiry.
+#[rstest]
+#[case::gemini_retry_after_header(false, Some("5"), None, Some(5))]
+#[case::gemini_retry_info(false, None, Some("30s"), Some(30))]
+#[case::gemini_header_over_retry_info(false, Some("7"), Some("30s"), Some(7))]
+#[case::gemini_without_hints(false, None, None, None)]
+#[case::openai_retry_after_header(true, Some("5"), None, Some(5))]
+#[case::openai_without_hints(true, None, None, None)]
 #[tokio::test]
-async fn test_should_honor_retry_after_beyond_deadline() {
+async fn test_should_report_rate_limit_when_wait_exceeds_deadline(
+    #[case] openai: bool,
+    #[case] header: Option<&str>,
+    #[case] retry_info: Option<&str>,
+    #[case] expected: Option<u64>,
+) {
     let server = MockServer::start().await;
+    let mut response = ResponseTemplate::new(429);
+    response = if openai {
+        response.set_body_json(json!({"error":{"code":"rate_limit_exceeded","type":"requests"}}))
+    } else {
+        response.set_body_json(google_rate_limit(retry_info))
+    };
+    if let Some(value) = header {
+        response = response.insert_header("retry-after", value);
+    }
     Mock::given(method("POST"))
-        .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "5"))
+        .respond_with(response)
         .expect(1)
         .mount(&server)
         .await;
     let mut s = settings();
-    s.timeout_ms = 50;
+    s.timeout_ms = 2_000;
     s.retry = RetryConfig::default();
-    let error = client(&server, true, s)
-        .decide::<Triage>("ticket")
-        .await
-        .unwrap_err();
-    if cfg!(feature = "retry") {
-        assert!(matches!(error, Error::Timeout));
+    // The computed backoff alone already exceeds the deadline when the server gives no hint.
+    s.retry.initial_backoff_ms = 5_000;
+    s.retry.max_backoff_ms = 5_000;
+    let client = if openai {
+        client(&server, true, s)
     } else {
-        assert!(matches!(error, Error::RateLimited { .. }));
-    }
+        gemini_client(&server, s)
+    };
+    let started = std::time::Instant::now();
+    let error = client.decide::<Triage>("ticket").await.unwrap_err();
+    assert!(
+        matches!(error, Error::RateLimited { retry_after_secs } if retry_after_secs == expected),
+        "unexpected error {error:?}"
+    );
+    assert!(error.is_retryable());
+    assert!(started.elapsed() < Duration::from_secs(1));
+}
+#[cfg(feature = "retry")]
+#[rstest]
+#[case::gemini_retry_info(false, Some("1s"), Duration::from_secs(1))]
+#[case::gemini_computed_backoff(false, None, Duration::from_millis(100))]
+#[case::openai_computed_backoff(true, None, Duration::from_millis(100))]
+#[tokio::test]
+async fn test_should_retry_rate_limits_that_fit_the_deadline(
+    #[case] openai: bool,
+    #[case] retry_info: Option<&str>,
+    #[case] waited: Duration,
+) {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(429).set_body_json(google_rate_limit(retry_info)))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    // A terminal answer proves the retry was sent after the wait.
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(403))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let mut s = settings();
+    s.retry = RetryConfig::default();
+    s.retry.initial_backoff_ms = 100;
+    let client = if openai {
+        client(&server, true, s)
+    } else {
+        gemini_client(&server, s)
+    };
+    let started = std::time::Instant::now();
+    let error = client.decide::<Triage>("ticket").await.unwrap_err();
+    assert!(
+        matches!(error, Error::PermissionDenied),
+        "unexpected error {error:?}"
+    );
+    assert!(started.elapsed() >= waited);
 }
 #[tokio::test]
 async fn test_should_enforce_body_caps_and_duplicate_key_rejection() {
@@ -785,12 +875,14 @@ async fn test_should_honor_http_date_retry_after_for_service_unavailable() {
         .mount(&server)
         .await;
     let mut s = settings();
-    s.timeout_ms = 100;
+    s.timeout_ms = 2_000;
     s.retry = RetryConfig::default();
+    let started = std::time::Instant::now();
     assert!(matches!(
         client(&server, true, s).decide::<Triage>("ticket").await,
-        Err(Error::Timeout)
+        Err(Error::Api { status: 503, .. })
     ));
+    assert!(started.elapsed() < Duration::from_secs(1));
 }
 #[tokio::test]
 async fn test_should_not_retry_insufficient_quota_type_without_code() {

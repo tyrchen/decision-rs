@@ -115,7 +115,11 @@ shared across clients. Custom deployments declare a full `Endpoint` URL, protoco
 
 Network deadlines include queueing, body reads and backoff. Retries cover connection
 establishment failures, transient 429 and 500/502/503/504, never exhausted quota or
-ambiguous failures after sending. Evidence, schemas, bodies and concurrency are bounded.
+ambiguous failures after sending. When the next wait (`Retry-After`, Google
+`RetryInfo` or computed backoff) cannot fit in the deadline, the call returns the
+server's error at once, so a rate limit stays `Error::RateLimited` with its delay;
+`Error::Timeout` means the deadline actually expired. Evidence, schemas, bodies and
+concurrency are bounded.
 
 | Feature | Default | Purpose |
 |---|---|---|

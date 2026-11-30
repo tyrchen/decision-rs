@@ -7,7 +7,7 @@ same business types, acceptance methods and error categories work on every backe
 
 ```toml
 [dependencies]
-decision-rs = "0.7.0"
+decision-rs = "0.8.0"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
 
@@ -101,6 +101,13 @@ PDF input are not exposed.
 Gemini reports no model name, so `ResponseMeta::returned_model` is `None` there and
 `Some` on every other provider.
 
+Gemini also runs keyless: `Client::builder(Provider::Gemini).token_source(source).quota_project(project)`
+sends a short-lived OAuth access token as `Authorization: Bearer` and bills
+`x-goog-user-project`, never `x-goog-api-key`. `source` is your `Arc<dyn TokenSource>`
+adapter over any identity library (for example workload identity federation); the SDK
+fetches a token per attempt, refreshes once after HTTP 401 and depends on no Google crate.
+Token sources also work for other providers and custom `Endpoint`s via `Auth::token`.
+
 Clients freeze provider, model and credentials together. `Client::builder` accepts
 validated runtime settings and an SDK-controlled `HttpClient` pool that can be
 shared across clients. Custom deployments declare a full `Endpoint` URL, protocol,
@@ -126,6 +133,7 @@ Run `make build`, `make test`, `make lint`, `make feature-check`, `make audit`, 
 `make publish-check` for the release gates. `make test-live` requires all five
 provider credentials plus the Cloudflare account and can incur API charges; individual provider filters are
 shown in the quickstart. `make test-live-jev` checks pinned 1.14 and the rolling alias;
-`make test-live-cloudflare` runs only the three Clef models; `make test-live-gemini` runs Gemini.
+`make test-live-cloudflare` runs only the three Clef models; `make test-live-gemini` runs Gemini and
+`make test-live-gemini-token` runs keyless Gemini (`GEMINI_ACCESS_TOKEN`, `GEMINI_QUOTA_PROJECT`).
 The nine examples cover typed/dynamic questions, thresholds,
 sampling, batches, custom endpoints and case files.

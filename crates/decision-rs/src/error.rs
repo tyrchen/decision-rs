@@ -1,6 +1,6 @@
 //! Stable, redacted errors shared by every decision backend.
 
-use crate::{metadata::ResponseMeta, provider::Provider};
+use crate::{TokenError, metadata::ResponseMeta, provider::Provider};
 
 /// Invalid schema diagnostics, safe to cache and display.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -51,9 +51,14 @@ pub enum Error {
     /// A built-in model belongs to a different provider.
     #[error("model is incompatible with selected backend")]
     UnsupportedModel,
-    /// Authentication failed.
+    /// Authentication failed. With a token source, the server rejected both the
+    /// cached and one refreshed token.
     #[error("authentication failed")]
     Authentication,
+    /// The caller's `TokenSource` failed or returned a malformed token; the attempt
+    /// was not sent. Not retried.
+    #[error("token source failed")]
+    TokenSource(#[source] TokenError),
     /// Access is forbidden.
     #[error("permission denied")]
     PermissionDenied,

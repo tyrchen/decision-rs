@@ -1,6 +1,6 @@
 # Quickstart
 
-Add `decision-rs = "0.7.0"` and Tokio with `macros` and
+Add `decision-rs = "0.8.0"` and Tokio with `macros` and
 `rt-multi-thread`. Rust 1.99 and edition 2024 are required. Default features include
 derives, bounded retry and rustls with aws-lc-rs.
 
@@ -110,6 +110,7 @@ cargo test --test live --all-features test_should_accept_hosted_protocol::case_1
 cargo test --test live --all-features test_should_accept_hosted_protocol::case_2 -- --ignored --exact # OpenRouter
 cargo test --test live --all-features test_should_accept_hosted_protocol::case_3 -- --ignored --exact # TypeSafe
 make test-live-gemini # Gemini Decisions; GEMINI_API_KEY required
+make test-live-gemini-token # Keyless Gemini; GEMINI_ACCESS_TOKEN and GEMINI_QUOTA_PROJECT required
 make test-live-images # One synthetic frame to OpenAI and Gemini; both keys required
 make test-live-jev # Pinned 1.14 and rolling alias on both Jev providers
 make test-live-cloudflare # All three Clef models; token and account required
@@ -166,6 +167,54 @@ Behavior specific to Gemini:
   unnormalized entries.
 
 See the [research record](research/gemini-decisions.md) for sources and evidence limits.
+
+### Keyless Gemini (OAuth access tokens)
+
+Gemini Decisions also accepts a short-lived OAuth access token instead of an API key.
+Implement `TokenSource` over your identity library (workload identity federation, a
+service account, a metadata server) and name the project Google bills:
+
+```rust,no_run
+# fn setup() -> Result<(), decision_rs::Error> {
+use std::sync::Arc;
+use decision_rs::{Client, Provider, TokenFetch, TokenFuture, TokenSource};
+
+#[derive(Debug)]
+struct Federated; // wraps your credential, which caches and refreshes
+impl TokenSource for Federated {
+    fn token(&self, fetch: TokenFetch) -> TokenFuture<'_> {
+        Box::pin(async move {
+            // TokenFetch::Refresh follows an HTTP 401: bypass any cached token.
+            let _ = fetch;
+            Ok(decision_rs::SecretString::from("ya29.from-your-identity-library"))
+        })
+    }
+}
+
+let client = Client::builder(Provider::Gemini)
+    .token_source(Arc::new(Federated))
+    .quota_project("my-gcp-project".parse()?)
+    .build()?;
+# Ok(())
+# }
+```
+
+- Each HTTP attempt fetches a token with `TokenFetch::Cached` and sends
+  `Authorization: Bearer <token>` plus `x-goog-user-project`; `x-goog-api-key` is never sent.
+  Token fetches count against the request deadline.
+- On HTTP 401 the SDK fetches once more with `TokenFetch::Refresh` and repeats that attempt
+  once, outside the retry budget. A second 401 returns `Error::Authentication`.
+- A failing source, or a token that is empty, longer than 8 KiB or not visible ASCII, returns
+  `Error::TokenSource` without sending the attempt; it is not retried.
+- `token_source` and `api_key` are mutually exclusive, and `quota_project` requires a
+  token source and the Gemini protocol: `build` rejects other combinations with
+  `Error::InvalidConfiguration`. Without a quota project Google bills the token's own project.
+- Other providers and custom endpoints accept tokens too (`Auth::token(source, None)`), always
+  as `Authorization: Bearer`.
+- Header values are marked sensitive, `Debug` never prints tokens, and the SDK depends on no
+  Google crate.
+- `make test-live-gemini-token` runs the hosted smoke test with `GEMINI_ACCESS_TOKEN` and
+  `GEMINI_QUOTA_PROJECT`.
 
 ## Image evidence
 

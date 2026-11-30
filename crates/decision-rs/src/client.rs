@@ -7,7 +7,8 @@ use tokio::sync::Semaphore;
 
 use crate::{
     Auth, CloudflareAccountId, Config, Decision, DecisionResponse, DecodeError, Endpoint, Error,
-    HttpClient, Input, IntoInput, Model, Provider, Questions, ResponseMeta, Settings,
+    HttpClient, Input, IntoInput, Model, Provider, Questions, QuotaProject, ResponseMeta, Settings,
+    TokenSource,
     backend::ResponsePlan,
     target::{HostedSelection, ResolvedCall, Target},
     transport::Transport,
@@ -89,6 +90,8 @@ impl fmt::Debug for Client {
 pub struct ClientBuilder {
     selection: HostedSelection,
     key: Option<SecretString>,
+    token: Option<Arc<dyn TokenSource>>,
+    quota_project: Option<QuotaProject>,
     model: Model,
     http: Option<HttpClient>,
     settings: Settings,
@@ -119,6 +122,39 @@ impl ClientBuilder {
     #[must_use]
     pub fn api_key(mut self, key: impl Into<SecretString>) -> Self {
         self.key = Some(key.into());
+        self
+    }
+    /// Authenticate with OAuth access tokens instead of an API key; the two are mutually
+    /// exclusive at build time. Every protocol, Gemini included, receives
+    /// `Authorization: Bearer`; a 401 triggers one refreshed retry.
+    ///
+    /// ```no_run
+    /// # fn example(source: std::sync::Arc<dyn decision_rs::TokenSource>) -> Result<(), decision_rs::Error> {
+    /// let client = decision_rs::Client::builder(decision_rs::Provider::Gemini)
+    ///     .token_source(source)
+    ///     .quota_project("my-project".parse()?)
+    ///     .build()?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn token_source(mut self, source: Arc<dyn TokenSource>) -> Self {
+        self.token = Some(source);
+        self
+    }
+    /// Bill keyless Gemini calls to this Google Cloud project (`x-goog-user-project`).
+    /// Requires `token_source` and the Gemini provider; build rejects any other combination.
+    ///
+    /// ```no_run
+    /// # fn example() -> Result<(), decision_rs::Error> {
+    /// let builder = decision_rs::Client::builder(decision_rs::Provider::Gemini)
+    ///     .quota_project("my-project".parse()?);
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn quota_project(mut self, project: QuotaProject) -> Self {
+        self.quota_project = Some(project);
         self
     }
     /// Select a logical model.
@@ -163,7 +199,9 @@ impl ClientBuilder {
     }
     /// Freeze and validate all configuration before any HTTP request.
     /// # Errors
-    /// Rejects missing/invalid credentials, invalid settings or an incompatible model.
+    /// Rejects missing/invalid credentials, both an API key and a token source, a quota
+    /// project without a token source or outside Gemini, invalid settings or an incompatible
+    /// model.
     ///
     /// ```no_run
     /// # fn example() -> Result<(), decision_rs::Error> {
@@ -174,10 +212,25 @@ impl ClientBuilder {
     pub fn build(self) -> Result<Client, Error> {
         let provider = self.selection.provider;
         let target = self.selection.into_target()?;
+        let auth = match (self.key, self.token) {
+            (Some(_), Some(_)) => {
+                return Err(Error::InvalidConfiguration(
+                    "API key and token source are mutually exclusive",
+                ));
+            }
+            (Some(_), None) if self.quota_project.is_some() => {
+                return Err(Error::InvalidConfiguration(
+                    "quota project requires a token source",
+                ));
+            }
+            (Some(key), None) => Auth::ApiKey(key),
+            (None, Some(source)) => Auth::token(source, self.quota_project),
+            (None, None) => return Err(Error::MissingCredentials),
+        };
         Client::construct(
             Some(provider),
             target,
-            Auth::ApiKey(self.key.ok_or(Error::MissingCredentials)?),
+            auth,
             self.model,
             self.http,
             self.settings,
@@ -194,8 +247,10 @@ impl Client {
         settings: Settings,
     ) -> Result<Self, Error> {
         settings.validate()?;
+        let call = target.resolve(&model, provider)?;
         auth.validate()?;
-        let resolved_model = target.resolve(&model, provider)?.model;
+        auth.check_protocol(call.endpoint.backend)?;
+        let resolved_model = call.model;
         let http = match http {
             Some(http) => http,
             None => HttpClient::new()?,
@@ -243,6 +298,8 @@ impl Client {
                 account: None,
             },
             key: None,
+            token: None,
+            quota_project: None,
             model: Model::Default,
             http: None,
             settings: Settings::default(),
@@ -601,11 +658,12 @@ impl Client {
             &call.wire_model,
             self.inner.transport.settings.limits.request_bytes,
         )?;
-        let request = self
+        let request = self.inner.transport.request(&call.endpoint, body)?;
+        let received = self
             .inner
             .transport
-            .request(&call.endpoint, &self.inner.auth, body)?;
-        let received = self.inner.transport.send(request, backend).await?;
+            .send(request, backend, &self.inner.auth)
+            .await?;
         let decoded = backend.decode(&received.body, &plan)?;
         let meta = ResponseMeta {
             provider: self.inner.provider,
@@ -1370,6 +1428,38 @@ mod gemini_tests {
             Err(Error::Authentication)
         ));
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+    #[derive(Debug)]
+    struct StaticToken;
+    impl crate::TokenSource for StaticToken {
+        fn token(&self, _fetch: crate::TokenFetch) -> crate::TokenFuture<'_> {
+            Box::pin(async { Ok(SecretString::from("uniquely-sensitive-token")) })
+        }
+    }
+    #[tokio::test]
+    async fn test_should_mark_token_headers_sensitive() {
+        let auth = Auth::token(
+            Arc::new(StaticToken),
+            Some("billing-project".parse().unwrap()),
+        );
+        let headers = auth
+            .headers(Backend::Gemini, crate::TokenFetch::Cached)
+            .await
+            .unwrap();
+        let authorization = headers.get("authorization").unwrap();
+        assert!(authorization.is_sensitive());
+        assert_eq!(authorization, "Bearer uniquely-sensitive-token");
+        assert_eq!(
+            headers.get("x-goog-user-project").unwrap(),
+            "billing-project"
+        );
+        assert!(headers.get("x-goog-api-key").is_none());
+        assert!(!format!("{headers:?}").contains("uniquely-sensitive-token"));
+        let client = Client::builder(Provider::Gemini)
+            .token_source(Arc::new(StaticToken))
+            .build()
+            .unwrap();
+        assert!(!format!("{client:?} {:?}", client.inner).contains("uniquely-sensitive-token"));
     }
     #[test]
     fn test_should_resolve_gemini_construction_paths() {

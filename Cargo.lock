@@ -293,7 +293,7 @@ checksum = "092966b41edc516079bdf31ec78a2e0588d1d0c08f78b91d8307215928642b2b"
 
 [[package]]
 name = "decision-macros"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "darling",
  "heck",
@@ -304,7 +304,7 @@ dependencies = [
 
 [[package]]
 name = "decision-rs"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",

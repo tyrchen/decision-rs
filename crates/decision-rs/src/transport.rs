@@ -3,12 +3,13 @@
 use std::{
     fmt,
     net::IpAddr,
+    sync::Arc,
     time::{Duration, SystemTime},
 };
 
 use reqwest::{
-    Client as ReqwestClient, Request, Url,
-    header::{AUTHORIZATION, CONTENT_TYPE, HeaderName, HeaderValue},
+    Client as ReqwestClient, Request, StatusCode, Url,
+    header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue},
 };
 use secrecy::{ExposeSecret, SecretString};
 use tokio::{
@@ -16,7 +17,9 @@ use tokio::{
     time::{Instant, sleep, timeout_at},
 };
 
-use crate::{Error, Settings, backend::Backend};
+use crate::{
+    Error, QuotaProject, Settings, TokenFetch, TokenSource, backend::Backend, token::fetch_token,
+};
 
 /// Shared SDK-controlled connection pool. Redirects and implicit retries are disabled.
 #[derive(Debug, Clone)]
@@ -81,6 +84,7 @@ impl HttpClient {
     }
 }
 const GOOGLE_API_KEY: HeaderName = HeaderName::from_static("x-goog-api-key");
+const GOOGLE_USER_PROJECT: HeaderName = HeaderName::from_static("x-goog-user-project");
 
 /// Authentication for an explicitly configured endpoint.
 #[derive(Debug, Clone)]
@@ -89,17 +93,64 @@ pub enum Auth {
     /// API key, redacted in Debug. Sent as `x-goog-api-key` to Gemini endpoints and as
     /// a Bearer credential to every other protocol.
     ApiKey(SecretString),
+    /// Short-lived OAuth access token fetched per HTTP attempt and sent as
+    /// `Authorization: Bearer` to every protocol, Gemini included. Build with `Auth::token`.
+    #[non_exhaustive]
+    Token {
+        /// Caller-owned token provider; it caches and refreshes.
+        source: Arc<dyn TokenSource>,
+        /// Gemini only: the project billed for the call, sent as `x-goog-user-project`.
+        /// Other protocols reject it when the client is built.
+        quota_project: Option<QuotaProject>,
+    },
     /// Anonymous authentication, only available with a custom endpoint.
     None,
 }
 impl Auth {
+    /// Authenticate with OAuth access tokens from `source`. A quota project is only
+    /// accepted for the Gemini protocol, where Google bills it for the call.
+    ///
+    /// ```no_run
+    /// # fn example(source: std::sync::Arc<dyn decision_rs::TokenSource>) -> Result<(), decision_rs::Error> {
+    /// let endpoint = decision_rs::Endpoint::gemini_decisions("https://gateway.example/v1beta/decisions")?;
+    /// let auth = decision_rs::Auth::token(source, Some("my-project".parse()?));
+    /// let client = decision_rs::Client::for_endpoint(endpoint, auth, "gateway-model".parse()?)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn token(source: Arc<dyn TokenSource>, quota_project: Option<QuotaProject>) -> Self {
+        Self::Token {
+            source,
+            quota_project,
+        }
+    }
     /// Validate the credential independently of the protocol that will carry it.
     pub(crate) fn validate(&self) -> Result<(), Error> {
         self.key().map(drop)
     }
+    /// Reject a quota project for any protocol other than Gemini.
+    pub(crate) fn check_protocol(&self, backend: Backend) -> Result<(), Error> {
+        match (self, backend) {
+            (
+                Self::Token {
+                    quota_project: Some(_),
+                    ..
+                },
+                Backend::OpenAi
+                | Backend::Jev
+                | Backend::SystemOne
+                | Backend::Cloudflare
+                | Backend::ClefSystemOne,
+            ) => Err(Error::InvalidConfiguration(
+                "quota project requires the Gemini protocol",
+            )),
+            _ => Ok(()),
+        }
+    }
     fn key(&self) -> Result<Option<&str>, Error> {
         match self {
-            Self::None => Ok(None),
+            Self::None | Self::Token { .. } => Ok(None),
             Self::ApiKey(secret) => {
                 let key = secret.expose_secret();
                 if key.is_empty() || key.len() > 4096 || !key.bytes().all(|b| b.is_ascii_graphic())
@@ -109,6 +160,38 @@ impl Auth {
                 Ok(Some(key))
             }
         }
+    }
+    /// Whether an HTTP 401 can be answered by fetching a fresh credential.
+    fn refreshes(&self) -> bool {
+        matches!(self, Self::Token { .. })
+    }
+    /// Headers for one HTTP attempt; token sources are consulted here, never cached.
+    pub(crate) async fn headers(
+        &self,
+        backend: Backend,
+        fetch: TokenFetch,
+    ) -> Result<HeaderMap, Error> {
+        let mut headers = HeaderMap::new();
+        match self {
+            Self::Token {
+                source,
+                quota_project,
+            } => {
+                let token = fetch_token(source.as_ref(), fetch).await?;
+                headers.insert(AUTHORIZATION, bearer(token.expose_secret())?);
+                if let (Backend::Gemini, Some(project)) = (backend, quota_project) {
+                    let value = HeaderValue::from_str(project.as_str())
+                        .map_err(|_| Error::InvalidConfiguration("quota project"))?;
+                    headers.insert(GOOGLE_USER_PROJECT, value);
+                }
+            }
+            Self::ApiKey(_) | Self::None => {
+                if let Some((name, value)) = self.header(backend)? {
+                    headers.insert(name, value);
+                }
+            }
+        }
+        Ok(headers)
     }
     pub(crate) fn header(
         &self,
@@ -123,15 +206,19 @@ impl Auth {
             | Backend::Jev
             | Backend::SystemOne
             | Backend::Cloudflare
-            | Backend::ClefSystemOne => (
-                AUTHORIZATION,
-                HeaderValue::from_str(&format!("Bearer {key}")),
-            ),
+            | Backend::ClefSystemOne => return Ok(Some((AUTHORIZATION, bearer(key)?))),
         };
         let mut value = value.map_err(|_| Error::InvalidConfiguration("API key encoding"))?;
         value.set_sensitive(true);
         Ok(Some((name, value)))
     }
+}
+/// A sensitive `Bearer` value; inputs are already restricted to visible ASCII.
+fn bearer(credential: &str) -> Result<HeaderValue, Error> {
+    let mut value = HeaderValue::from_str(&format!("Bearer {credential}"))
+        .map_err(|_| Error::InvalidConfiguration("credential encoding"))?;
+    value.set_sensitive(true);
+    Ok(value)
 }
 /// Complete custom URL paired with an explicit protocol.
 #[derive(Clone)]
@@ -248,12 +335,15 @@ pub(crate) struct Transport {
 struct AttemptError {
     error: Error,
     retry_after: Option<Duration>,
+    /// The server answered HTTP 401.
+    unauthorized: bool,
 }
 impl From<Error> for AttemptError {
     fn from(error: Error) -> Self {
         Self {
             error,
             retry_after: None,
+            unauthorized: false,
         }
     }
 }
@@ -278,24 +368,24 @@ pub(crate) struct Received {
     pub latency: Duration,
 }
 impl Transport {
-    pub fn request(
-        &self,
-        endpoint: &Endpoint,
-        auth: &Auth,
-        body: Vec<u8>,
-    ) -> Result<Request, Error> {
-        let mut builder = self
-            .http
+    /// The unauthenticated request; `send` adds credentials to every attempt.
+    pub fn request(&self, endpoint: &Endpoint, body: Vec<u8>) -> Result<Request, Error> {
+        self.http
             .0
             .post(endpoint.url.clone())
             .header(CONTENT_TYPE, "application/json")
-            .body(body);
-        if let Some((name, value)) = auth.header(endpoint.backend)? {
-            builder = builder.header(name, value);
-        }
-        builder.build().map_err(Error::Transport)
+            .body(body)
+            .build()
+            .map_err(Error::Transport)
     }
-    pub async fn send(&self, request: Request, backend: Backend) -> Result<Received, Error> {
+    /// Send with bounded retries. A token-authenticated attempt rejected with HTTP 401 is
+    /// repeated once with a refreshed token, outside the retry budget, at most once per call.
+    pub async fn send(
+        &self,
+        request: Request,
+        backend: Backend,
+        auth: &Auth,
+    ) -> Result<Received, Error> {
         // A byte-backed request must be clonable before the first send.
         if request.try_clone().is_none() {
             return Err(Error::InvalidConfiguration("request cannot be cloned"));
@@ -303,14 +393,17 @@ impl Transport {
         let start = Instant::now();
         let deadline = start + self.settings.timeout();
         let mut attempts = 0_u32;
+        let mut fetch = TokenFetch::Cached;
+        let mut refreshed = false;
         loop {
             attempts = attempts.saturating_add(1);
             let next = request
                 .try_clone()
                 .ok_or(Error::InvalidConfiguration("request cannot be cloned"))?;
-            let result = timeout_at(deadline, self.attempt(next, backend))
+            let result = timeout_at(deadline, self.authorized(next, backend, auth, fetch))
                 .await
                 .map_err(|_| Error::Timeout)?;
+            fetch = TokenFetch::Cached;
             match result {
                 Ok((body, request_id)) => {
                     return Ok(Received {
@@ -320,11 +413,17 @@ impl Transport {
                         latency: start.elapsed(),
                     });
                 }
+                Err(failure) if failure.unauthorized && auth.refreshes() && !refreshed => {
+                    refreshed = true;
+                    fetch = TokenFetch::Refresh;
+                }
                 Err(failure) => {
                     let error = failure.error;
+                    // The single token refresh does not consume the retry budget.
+                    let counted = attempts.saturating_sub(u32::from(refreshed));
                     if !cfg!(feature = "retry")
                         || !error.is_retryable()
-                        || attempts >= self.settings.retry.max_attempts
+                        || counted >= self.settings.retry.max_attempts
                     {
                         return Err(error);
                     }
@@ -332,7 +431,7 @@ impl Transport {
                         .settings
                         .retry
                         .initial_backoff_ms
-                        .saturating_mul(2_u64.saturating_pow(attempts.saturating_sub(1)))
+                        .saturating_mul(2_u64.saturating_pow(counted.saturating_sub(1)))
                         .min(self.settings.retry.max_backoff_ms);
                     let wait = failure
                         .retry_after
@@ -346,6 +445,17 @@ impl Transport {
                 }
             }
         }
+    }
+    async fn authorized(
+        &self,
+        mut request: Request,
+        backend: Backend,
+        auth: &Auth,
+        fetch: TokenFetch,
+    ) -> Result<(Vec<u8>, Option<String>), AttemptError> {
+        let headers = auth.headers(backend, fetch).await?;
+        request.headers_mut().extend(headers);
+        self.attempt(request, backend).await
     }
     async fn attempt(
         &self,
@@ -413,7 +523,11 @@ impl Transport {
                 } => Some(Duration::from_secs(secs)),
                 _ => None,
             });
-            return Err(AttemptError { error, retry_after });
+            return Err(AttemptError {
+                error,
+                retry_after,
+                unauthorized: status == StatusCode::UNAUTHORIZED,
+            });
         }
         Ok((body, request_id))
     }

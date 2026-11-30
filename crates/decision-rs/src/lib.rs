@@ -56,6 +56,7 @@ mod model;
 mod provider;
 mod question;
 mod target;
+mod token;
 mod transport;
 mod typed;
 #[cfg(feature = "yaml")]
@@ -79,6 +80,10 @@ pub use metadata::{DecisionResponse, ResponseMeta, Usage};
 pub use model::{Model, ModelId};
 pub use provider::Provider;
 pub use question::{GuidanceText, LevelSpec, Question, Questions, QuestionsBuilder};
+/// Secret wrapper used for API keys and `TokenSource` tokens, re-exported so token
+/// sources need no direct `secrecy` dependency.
+pub use secrecy::SecretString;
+pub use token::{QuotaProject, TokenError, TokenFetch, TokenFuture, TokenSource};
 pub use transport::{Auth, Endpoint, HttpClient};
 pub use typed::{
     Choice, ChoiceOptions, Decision, FromAnswer, Outcome, Predicate, Probability, Refusal, Score,

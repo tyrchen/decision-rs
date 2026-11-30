@@ -1,10 +1,14 @@
 //! Opt-in hosted protocol smoke tests. Credentials select a provider explicitly.
 
+use std::sync::Arc;
+
 use decision_rs::{
     Answer, Choice, ChoiceOptions, Client, Decision, Distribution, Image, ImageDetail, Input,
-    Model, Outcome, Predicate, Provider, RequestOptions, Score, ScoreLevels,
+    Model, Outcome, Predicate, Provider, RequestOptions, Score, ScoreLevels, TokenFetch,
+    TokenFuture, TokenSource,
 };
 use rstest::rstest;
+use secrecy::SecretString;
 
 #[derive(Debug, ChoiceOptions)]
 enum Team {
@@ -59,6 +63,56 @@ async fn test_should_accept_jev_114_protocol(
     #[case] model: Model,
 ) {
     check_hosted_model(provider, key_name, model).await;
+}
+
+/// A pre-minted access token from the environment; it cannot refresh.
+#[derive(Debug)]
+struct EnvironmentToken(SecretString);
+impl TokenSource for EnvironmentToken {
+    fn token(&self, _fetch: TokenFetch) -> TokenFuture<'_> {
+        let token = self.0.clone();
+        Box::pin(async move { Ok(token) })
+    }
+}
+
+/// Keyless Gemini: OAuth Bearer token billed to a quota project, no API key.
+#[tokio::test]
+#[ignore = "requires GEMINI_ACCESS_TOKEN and GEMINI_QUOTA_PROJECT; may incur API charges"]
+async fn test_should_accept_gemini_access_token() {
+    let token = std::env::var("GEMINI_ACCESS_TOKEN").expect("access token required");
+    let project = std::env::var("GEMINI_QUOTA_PROJECT")
+        .expect("quota project required")
+        .parse()
+        .unwrap();
+    let client = Client::builder(Provider::Gemini)
+        .token_source(Arc::new(EnvironmentToken(token.into())))
+        .quota_project(project)
+        .build()
+        .unwrap();
+    let result = client
+        .decide_with::<Review>(
+            RequestOptions::new("The screen arrived broken. Please refund me.").unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.meta.provider, Some(Provider::Gemini));
+    assert_eq!(result.meta.wire_model, "gemini-decision-1");
+    assert_eq!(result.meta.attempts, 1);
+    assert!(result.meta.usage.input_tokens > 0);
+    assert!(matches!(result.value.defect, Outcome::Answered(_)));
+    assert!(matches!(result.value.refund, Outcome::Answered(_)));
+    assert!(matches!(result.value.team, Outcome::Answered(_)));
+    assert!(matches!(result.value.urgency, Outcome::Answered(_)));
+    println!(
+        "keyless Gemini: defect={:?} refund={:?} team={:?} urgency={:?} input_tokens={} \
+         latency_ms={}",
+        result.value.defect,
+        result.value.refund,
+        result.value.team,
+        result.value.urgency,
+        result.meta.usage.input_tokens,
+        result.meta.latency.as_millis(),
+    );
 }
 
 async fn check_hosted_model(provider: Provider, key_name: &str, model: Model) {

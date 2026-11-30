@@ -3,7 +3,14 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 ---
-## [unreleased]
+## [decision-rs-v0.8.1](https://github.com/tyrchen/decision-rs/compare/decision-rs-v0.8.0..decision-rs-v0.8.1) - 2026-11-30
+
+### Bug Fixes
+
+- report rate limits instead of timeouts when the retry wait exceeds the deadline (0.8.1) (#9) - ([7dbaced](https://github.com/tyrchen/decision-rs/commit/7dbacedd70dafa3a2ceff865994370fb98a65eda)) - Tyr Chen
+
+---
+## [decision-rs-v0.8.0](https://github.com/tyrchen/decision-rs/compare/decision-rs-v0.7.0..decision-rs-v0.8.0) - 2026-11-30
 
 ### Features
 
@@ -12,6 +19,7 @@ All notable changes to this project will be documented in this file. See [conven
 ### Other
 
 - Update CHANGELOG.md - ([77717ab](https://github.com/tyrchen/decision-rs/commit/77717ab15b8f5066c194882ce1586a0a7166586f)) - Tyr Chen
+- Update CHANGELOG.md - ([c15d4a7](https://github.com/tyrchen/decision-rs/commit/c15d4a7f0c739c7acfabcc36e08504a476be0a3a)) - Tyr Chen
 
 ---
 ## [decision-rs-v0.7.0](https://github.com/tyrchen/decision-rs/compare/decision-rs-v0.6.0..decision-rs-v0.7.0) - 2026-11-17

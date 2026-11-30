@@ -65,7 +65,8 @@ pub enum Error {
     /// Credits, spending, or usage limits prevent requests.
     #[error("quota exhausted")]
     QuotaExceeded,
-    /// Transient rate limiting.
+    /// Transient rate limiting. Also returned without waiting when the retry delay would
+    /// outlast the request deadline.
     #[error("rate limited")]
     RateLimited {
         /// Server-requested delay in seconds.

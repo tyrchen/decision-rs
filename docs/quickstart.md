@@ -161,7 +161,8 @@ Behavior specific to Gemini:
   `Error::InvalidInput("upstream content filter blocked input")`. An invalid key,
   which Google reports as HTTP 400, maps to `Error::Authentication`. Daily quota
   exhaustion maps to `QuotaExceeded`. Other 429 responses are retried after the
-  server's `RetryInfo` delay, within the request deadline.
+  server's `Retry-After` or `RetryInfo` delay when it fits in the request deadline;
+  otherwise the call returns `Error::RateLimited` with that delay at once.
 - Documented responses round probabilities to as few as two decimals. The codec
   tolerates that rounding but still rejects missing, unknown or clearly
   unnormalized entries.

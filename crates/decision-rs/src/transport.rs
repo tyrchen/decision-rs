@@ -380,6 +380,9 @@ impl Transport {
     }
     /// Send with bounded retries. A token-authenticated attempt rejected with HTTP 401 is
     /// repeated once with a refreshed token, outside the retry budget, at most once per call.
+    /// When the next wait (server-requested or computed) cannot fit in the deadline, the
+    /// last retryable error is returned without waiting; `Error::Timeout` means the deadline
+    /// actually expired while queueing, sending or reading.
     pub async fn send(
         &self,
         request: Request,
@@ -436,12 +439,13 @@ impl Transport {
                     let wait = failure
                         .retry_after
                         .unwrap_or_else(|| Duration::from_millis(computed));
+                    // A wait that cannot end before the deadline leaves no attempt to make:
+                    // report the server's answer (a rate limit keeps its delay) at once
+                    // instead of a deadline that has not expired yet.
                     if wait >= deadline.saturating_duration_since(Instant::now()) {
-                        return Err(Error::Timeout);
+                        return Err(error);
                     }
-                    timeout_at(deadline, sleep(wait))
-                        .await
-                        .map_err(|_| Error::Timeout)?;
+                    sleep(wait).await;
                 }
             }
         }
